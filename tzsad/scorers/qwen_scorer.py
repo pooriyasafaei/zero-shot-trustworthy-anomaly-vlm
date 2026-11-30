@@ -27,6 +27,8 @@ import torch
 from PIL import Image, ImageFilter
 
 from ..data.corruptions import apply_corruption
+from ..utils.budget import TimeBudget, UnitTimer
+from ..utils.checkpoint import RecordCheckpoint
 from ..utils.logging import get_logger
 from .base import Scorer, ScoringContext
 from .prompts import class_name_for
@@ -50,6 +52,7 @@ class QwenScorerConfig:
     max_pixels: int = 512 * 28 * 28    # caps visual tokens; the T4-friendly setting
     prompt_variants: tuple[str, ...] = ()   # names from qwen_parse.PROMPT_VARIANTS
     generations_dir: str = ""          # if set, every raw generation is written here
+    checkpoint_path: str = ""          # if set, per-image records are appended here and resumed
 
 
 class QwenScorer(Scorer):
@@ -177,6 +180,130 @@ class QwenScorer(Scorer):
             p_yes = float(torch.sigmoid(yes - no))
         return sample, p_yes
 
+    # -- direct causal-audit probe ----------------------------------------
+    #: Short prompt used by :meth:`score_direct_verdict`. Semantically the same task
+    #: as the structured prompt, but it asks only for the verdict, so the answer
+    #: token is the *next* token and one forward pass suffices. Bumping this string
+    #: must bump PROBE_VERSION, because cached scores are keyed on it.
+    DIRECT_VERDICT_PROMPT = (
+        "You are an expert industrial quality inspector.\n"
+        "Inspect this manufactured {class_name}.\n"
+        "Based only on clearly visible evidence, is the item defective?\n"
+        "Respond with exactly one answer: YES or NO."
+    )
+    PROBE_VERSION = "direct-verdict-v1"
+
+    @torch.inference_mode()
+    def score_direct_verdict(self, image: Image.Image, class_name: str) -> dict:
+        """One forward pass; read P(YES) from the next-token logits.
+
+        The structured scorer generates a full OBSERVATION/DEFECT_TYPE/.../ANSWER
+        block before its verdict is available. A causal audit needs the verdict for
+        every intervention - 21 of them per image at K=19 - and does not need the
+        prose, so generating 120 tokens each time would dominate the runtime for no
+        scientific gain.
+
+        This is a *different measurement* from the structured scorer, not a faster
+        version of it: a model asked to answer immediately may answer differently
+        from one that reasons first. The audit therefore reports the correlation
+        between the two rather than assuming they agree.
+
+        Returns ``audit_p_yes``, ``audit_logit`` (= ``log P(YES)/P(NO)``) and probe
+        metadata. Leaves the scorer's own state and outputs untouched.
+        """
+        self.load()
+        prompt = self.DIRECT_VERDICT_PROMPT.format(class_name=class_name)
+        inputs = self._inputs(image, prompt)
+        logits = self._model(**inputs).logits[0, -1].float()
+        log_probs = torch.log_softmax(logits, dim=-1)
+        log_yes = torch.logsumexp(log_probs[self._yes_ids], dim=0)
+        log_no = torch.logsumexp(log_probs[self._no_ids], dim=0)
+        audit_logit = float(log_yes - log_no)
+        top_id = int(torch.argmax(logits))
+        return {
+            "audit_p_yes": float(torch.sigmoid(log_yes - log_no)),
+            "audit_logit": audit_logit,
+            "audit_log_yes": float(log_yes),
+            "audit_log_no": float(log_no),
+            "audit_top_token": self._processor.tokenizer.decode([top_id]),
+            "audit_top_is_verdict": bool(top_id in set(self._yes_ids) | set(self._no_ids)),
+            "probe_version": self.PROBE_VERSION,
+            "parse_ok": True,        # a logit read cannot fail to parse
+        }
+
+    @torch.inference_mode()
+    def score_generated_verdict(self, image: Image.Image, class_name: str) -> dict:
+        """Confirmation arm: the existing structured path, reported in probe schema.
+
+        Slower, but it exercises the same generation the rest of the repository
+        scores with, so a pilot conclusion can be checked against it.
+        """
+        self.load()
+        sample, p_yes = self._greedy_with_logprob(image, build_prompt(class_name))
+        parse_ok = p_yes is not None
+        return {
+            "audit_p_yes": float(p_yes) if parse_ok else float("nan"),
+            "audit_logit": (float(np.log(max(p_yes, 1e-9) / max(1 - p_yes, 1e-9)))
+                            if parse_ok else float("nan")),
+            "audit_top_token": "", "audit_top_is_verdict": parse_ok,
+            "probe_version": "generated-verdict-v1",
+            "parse_ok": parse_ok,
+            "observation": sample.observation,
+            "predicted_defect": sample.defect_type,
+            "predicted_location": sample.location,
+            "predicted_confidence": sample.confidence,
+            "generated_vote": sample.vote,
+            "generation_text": sample.text,
+        }
+
+    @torch.inference_mode()
+    def score_direct_verdict_batch(self, images: Sequence[Image.Image],
+                                   class_name: str) -> list[dict]:
+        """:meth:`score_direct_verdict` for several images in one forward pass.
+
+        Same prompt, same token read-out, same output schema. Padding is on the
+        left so the last position is the real next-token position for every row;
+        in the causal audit every image in a batch comes from one target and has
+        the same resolution, so in practice the rows are equal length and there is
+        no padding at all. fp16 batched kernels can differ from the unbatched path
+        in the last bits, which the v2 smoke run measures and logs.
+        """
+        if len(images) == 1:
+            return [self.score_direct_verdict(images[0], class_name)]
+        self.load()
+        prompt = self.DIRECT_VERDICT_PROMPT.format(class_name=class_name)
+        messages = [{"role": "user", "content": [
+            {"type": "image", "image": images[0]}, {"type": "text", "text": prompt}]}]
+        chat = self._processor.apply_chat_template(messages, tokenize=False,
+                                                   add_generation_prompt=True)
+        tok = self._processor.tokenizer
+        side = tok.padding_side
+        tok.padding_side = "left"
+        try:
+            inputs = self._processor(text=[chat] * len(images), images=list(images),
+                                     padding=True, return_tensors="pt").to(self._model.device)
+        finally:
+            tok.padding_side = side
+        logits = self._model(**inputs).logits[:, -1].float()
+        log_probs = torch.log_softmax(logits, dim=-1)
+        log_yes = torch.logsumexp(log_probs[:, self._yes_ids], dim=1)
+        log_no = torch.logsumexp(log_probs[:, self._no_ids], dim=1)
+        verdict = set(self._yes_ids) | set(self._no_ids)
+        out = []
+        for i in range(len(images)):
+            top_id = int(torch.argmax(logits[i]))
+            out.append({
+                "audit_p_yes": float(torch.sigmoid(log_yes[i] - log_no[i])),
+                "audit_logit": float(log_yes[i] - log_no[i]),
+                "audit_log_yes": float(log_yes[i]),
+                "audit_log_no": float(log_no[i]),
+                "audit_top_token": tok.decode([top_id]),
+                "audit_top_is_verdict": bool(top_id in verdict),
+                "probe_version": self.PROBE_VERSION,
+                "parse_ok": True,
+            })
+        return out
+
     @torch.no_grad()
     def _sample(self, image: Image.Image, prompt_text: str, n: int) -> list[VlmSample]:
         inputs = self._inputs(image, prompt_text)
@@ -191,16 +318,44 @@ class QwenScorer(Scorer):
         return [parse_generation(t) for t in texts]
 
     # -- Scorer API --------------------------------------------------------
-    def score_index(self, index: pd.DataFrame, ctx: ScoringContext) -> pd.DataFrame:
-        """Run the VLM over every row of ``index`` and return per-image records."""
-        self.load()
+    def score_index(self, index: pd.DataFrame, ctx: ScoringContext,
+                    budget: TimeBudget | None = None) -> pd.DataFrame:
+        """Run the VLM over every row of ``index`` and return per-image records.
+
+        With ``checkpoint_path`` set, each image's record is appended as it is
+        produced and already-scored images are skipped on a later run. A VLM pass
+        over MVTec takes hours; losing it to an expiring session is not acceptable,
+        and the generations dumped alongside are useless without their scores.
+        """
         gen_dir = Path(self.config.generations_dir) if self.config.generations_dir else None
         if gen_dir:
             gen_dir.mkdir(parents=True, exist_ok=True)
         variants = [v for v in PROMPT_VARIANTS if v.name in self.config.prompt_variants]
 
+        ckpt = RecordCheckpoint(self.config.checkpoint_path) if self.config.checkpoint_path else None
+        todo = index
+        if ckpt is not None:
+            done = ckpt.done_ids()
+            todo = index[~index["image_id"].astype(str).isin(done)]
+            if len(done):
+                log.info("resuming: %d/%d images already scored, %d to go",
+                         len(done), len(index), len(todo))
+        if len(todo) == 0 and ckpt is not None:
+            return self.finalize(_ordered(ckpt.to_frame(), index), ctx)
+
+        self.load()
         rows: list[dict] = []
-        for n_done, (_, r) in enumerate(index.iterrows(), 1):
+        stopped_early = False
+        for n_done, (_, r) in enumerate(todo.iterrows(), 1):
+            # Stop before starting an image that cannot finish: a half-scored image
+            # is not a resumable state, and the checkpoint must stay consistent.
+            if budget is not None and not budget.has_room():
+                log.warning("time budget reached after %d/%d images this pass; %s",
+                            n_done - 1, len(todo), budget.report())
+                stopped_early = True
+                break
+            timer = UnitTimer(budget)
+            timer.__enter__()
             image = Image.open(r["path"]).convert("RGB")
             if ctx.corruption not in ("none", ""):
                 image = apply_corruption(image, ctx.corruption, int(ctx.severity))
@@ -254,11 +409,33 @@ class QwenScorer(Scorer):
             if gen_dir:
                 _dump_generations(gen_dir, r["image_id"], samples)
             rows.append(rec)
+            if ckpt is not None:
+                ckpt.append(rec)
+            timer.__exit__()
             if n_done % 25 == 0:
-                log.info("qwen scored %d/%d images", n_done, len(index))
+                log.info("qwen scored %d/%d images this pass", n_done, len(todo))
 
-        records = pd.DataFrame(rows)
-        return self.finalize(records, ctx)
+        if ckpt is not None:
+            ckpt.flush()
+            out = self.finalize(_ordered(ckpt.to_frame(), index), ctx)
+            out.attrs["complete"] = not stopped_early
+            return out
+        records = self.finalize(pd.DataFrame(rows), ctx)
+        records.attrs["complete"] = not stopped_early
+        return records
+
+
+def _ordered(records: pd.DataFrame, index: pd.DataFrame) -> pd.DataFrame:
+    """Put checkpointed records back into index order and drop anything stale.
+
+    A checkpoint may hold images from a previous, wider index; restricting to the
+    current one keeps the record file honest about what this run covers.
+    """
+    if records.empty:
+        return records
+    keep = records[records["image_id"].astype(str).isin(index["image_id"].astype(str))]
+    order = {v: i for i, v in enumerate(index["image_id"].astype(str))}
+    return keep.sort_values("image_id", key=lambda c: c.map(order)).reset_index(drop=True)
 
 
 def _dump_generations(gen_dir: Path, image_id: str, samples: Sequence[VlmSample]) -> None:
